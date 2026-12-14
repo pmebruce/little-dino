@@ -24,11 +24,23 @@ var mapReady=Promise.race([manifestRequest,manifestDeadline]).catch(function(){r
  map=manifest&&manifest.clips||{};
  english=manifest&&manifest.english_clips||{};
  eager=manifest&&Array.isArray(manifest.eager)?manifest.eager:[];
- if(ctx)warm();
+ if(ctx)warm();else prime();
 });
 function url(f){return BASE+f+'?v='+VER}
-function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=fetch(url(f)).then(function(r){if(!r.ok)throw 0;return r.arrayBuffer()}).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){buffers[f]=b;return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
-function warm(){if(warmed||!map)return;warmed=true;var list=eager.slice(),i=0;function next(){if(i>=list.length)return;load(list[i++]).catch(function(){}).then(next)}for(var k=0;k<4;k++)next()}
+// Start fetching a small first group without unlocking audio or decoding the whole library.
+var firstBytes={};
+function prime(){
+ eager.slice(0,8).forEach(function(f){
+  firstBytes[f]=readClip(f).catch(function(){return null});
+ });
+}
+function readClip(f){return fetch(url(f)).then(function(r){if(!r.ok)throw 0;return r.arrayBuffer()})}
+function takeClip(f){
+ var p=firstBytes[f];delete firstBytes[f];
+ return p?p.then(function(b){return b||readClip(f)}):readClip(f);
+}
+function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=takeClip(f).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){delete loading[f];buffers[f]=b;var keys=Object.keys(buffers);if(keys.length>40)delete buffers[keys[0]];return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
+function warm(){if(warmed||!map)return;warmed=true;var list=eager.slice(0,16),i=0;function next(){if(i>=list.length)return;load(list[i++]).catch(function(){}).then(next)}for(var k=0;k<4;k++)next()}
 function unlock(){var AC=window.AudioContext||window.webkitAudioContext;try{if(AC&&!ctx){ctx=new AC({latencyHint:'interactive'});warm()}if(ctx&&ctx.state!=='running')ctx.resume().catch(function(){});if(ctx&&!unlocked){unlocked=true;var s=ctx.createBufferSource();s.buffer=ctx.createBuffer(1,1,22050);s.connect(ctx.destination);s.start(0)}}catch(e){}if(!htmlAudio&&window.Audio){try{htmlAudio=new Audio();htmlAudio.preload='auto'}catch(e){}}}
 ['pointerdown','touchstart','touchend','mousedown','keydown'].forEach(function(t){window.addEventListener(t,unlock,{capture:true,passive:true})});
 function fire(u,type){try{u.dispatchEvent(new Event(type))}catch(e){try{var h=u['on'+type];if(h)h.call(u,{type:type,utterance:u})}catch(_){}}}
@@ -53,11 +65,64 @@ function toNative(item){
  runNative(item);
 }
 function runNative(item){cur=item;item.native=true;var w=function(){item.u.removeEventListener('end',w);item.u.removeEventListener('error',w);if(cur===item){cur=null;pump()}};item.u.addEventListener('end',w);item.u.addEventListener('error',w);try{nativeSpeak(item.u)}catch(e){w();fire(item.u,'error')}}
-function playBuffers(item,bufs){if(ctx.state!=='running'){playHtml(item);return}var i=0,vol=typeof item.u.volume==='number'?item.u.volume:1,src=null,timer=0;
+// Shape only matched Chinese narration. Keep original buffers for English and replay.
+function shapeVoice(b,slow){
+ if(b.numberOfChannels!==1||b.duration>60)return b;
+ const {abs,min,max,round,sqrt}=Math;
+ const x=b.getChannelData(0),hz=b.sampleRate,ms=n=>round(hz*n/1000);
+ let left=0,right=x.length;
+ while(left<right&&abs(x[left])<.004)left++;
+ while(right>left&&abs(x[right-1])<.004)right--;
+ if(right-left<ms(100))return b;
+ const start=max(0,left-ms(60)),end=min(x.length,right+ms(155));
+ const speed=slow ? .79:(right-left>ms(2800) ? .94:.90);
+ const hop=ms(20),radius=ms(8),stride=max(1,round(hz/8000));
+ const result=ctx.createBuffer(1,round((end-start)/speed),hz);
+ const y=result.getChannelData(0);
+ // Waveform similarity overlap-add. Align neighboring frames before crossfading.
+ y.set(x.subarray(start,start+2*hop));
+ for(let p=hop;p<y.length;p+=hop){
+  const target=start+round(p*speed);
+  let best=target,score=-Infinity;
+  if(p+2*hop<=y.length&&target+2*hop+radius<end){
+   for(let q=target-radius;q<=target+radius;q+=stride){
+    let sum=0,power=1e-10;
+    for(let j=0;j<hop;j+=stride*2){
+     const v=x[q+j];sum+=v*y[p+j];power+=v*v;
+    }
+    const match=sum/sqrt(power);
+    if(match>score){score=match;best=q}
+   }
+  }
+  const count=min(2*hop,y.length-p);
+  for(let j=0;j<count;j++){
+   const v=best+j<end?x[best+j]:0;
+   y[p+j]=j<hop?y[p+j]+(v-y[p+j])*j/hop:v;
+  }
+ }
+ let energy=0,peak=0;
+ for(let i=0;i<y.length;i++){const v=y[i];energy+=v*v;peak=max(peak,abs(v))}
+ const gain=min(1.8,.87/peak,.11/sqrt(energy/y.length));
+ const fade=ms(5);
+ for(let i=0;i<y.length;i++)y[i]*=gain*min(1,i/fade,(y.length-i-1)/fade);
+ return result;
+}
+function prepareVoice(s,b,u){
+ if(!isChinese(u)){s.buffer=b;return}
+ try{
+  const shaped=shapeVoice(b,u.rate>0&&u.rate<=.7);
+  s.buffer=shaped;
+  if(shaped!==b&&shaped.duration<3.1&&s.playbackRate.setValueCurveAtTime){
+   s.playbackRate.setValueCurveAtTime(new Float32Array([1,1.016,1.038,1.015,1.021,.995,.994]),ctx.currentTime,shaped.duration);
+  }
+ }catch(err){if(!s.buffer)s.buffer=b}
+}
+function playBuffers(item,bufs){if(cur!==item)return;if(ctx.state!=='running'){playHtml(item);return}var i=0,vol=typeof item.u.volume==='number'?item.u.volume:1,src=null,timer=0;
  stopCur=function(){clearTimeout(timer);if(src){src.onended=null;try{src.stop()}catch(e){}}};
- function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;s.buffer=bufs[i];if(isEnglish(item.u))s.playbackRate.value=(item.u.rate||.8)/.8;s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?110:0)};src=s;s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
+ function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;prepareVoice(s,bufs[i],item.u);if(isEnglish(item.u))s.playbackRate.value=(item.u.rate||.8)/.8;s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?110:0)};src=s;s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
  step()}
 function playHtml(item){
+ if(cur!==item)return;
  if(!htmlAudio){toNative(item);return}
  var index=0,startTimer;
  var volume=typeof item.u.volume==='number'?item.u.volume:1;
@@ -83,8 +148,10 @@ function playHtml(item){
   htmlAudio.onended=function(){clearTimeout(startTimer);index++;step()};
   htmlAudio.onerror=failed;
   try{
-   htmlAudio.volume=volume;htmlAudio.playbackRate=isEnglish(item.u)?(item.u.rate||.8)/.8:1;
+   htmlAudio.volume=volume;
    htmlAudio.src=url(item.fs[index]);
+   htmlAudio.preservesPitch=true;
+   htmlAudio.playbackRate=isChinese(item.u)?(item.u.rate>0&&item.u.rate<=.7?0.79:0.92):(item.u.rate||.8)/.8;
    startTimer=setTimeout(failed,4000);
    var playback=htmlAudio.play();
    if(playback&&playback.then)playback.then(started,failed);
@@ -108,6 +175,7 @@ function playItem(item){
  var settled=false,t=setTimeout(function(){if(!settled){settled=true;playHtml(item)}},800);
  Promise.all(item.fs.map(load)).then(function(b){if(!settled){settled=true;clearTimeout(t);playBuffers(item,b)}},function(){if(!settled){settled=true;clearTimeout(t);playHtml(item)}})}
 synth.speak=function(u){
+ if(cur&&!cur.native&&isChinese(u)&&norm(cur.u.text)===norm(u.text)&&cur.u.rate===u.rate&&!queue.length&&cur.u===u)return;
  if(!cur&&!queue.length&&(!supports(u)||(map&&!lookup(u))))return nativeSpeak(u);
  queue.push({u:u});
  pump();
